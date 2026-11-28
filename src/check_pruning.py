@@ -19,6 +19,10 @@ Each check runs on the full model and on a depth-pruned one (a block and two GRU
 7. Slim LEMMA backbones (lemma_backbone.py): at full width with 3 layers the slim backbone loads LEMMA's
    backbone weights strictly and gives the same output; thinner and shallower ones keep the 512 x 8 x 32
    interface, and LEMMA with one still gives a 4 x 32 x 128 image.
+8. Cut LEMMA built from LEMMA's weights (lemma_cut.py): the training forward gives LEMMA's output; a cut
+   that keeps everything gives LEMMA's output; when exactly the channels a half-width cut removes are made
+   inactive, the cut model still gives that model's output (so the right channels are copied); a saved
+   cut model loads back the same.
 """
 import os
 import tempfile
@@ -270,6 +274,64 @@ def check_slim_backbone():
     assert lemma.net.position_prior.vision.backbone is original  # with_backbone left LEMMA unchanged
 
 
+@torch.no_grad()
+def make_dead_backbone(backbone, width):
+    """Make exactly the channels a `width` cut removes inactive (batch-norm scale and shift 0, feed-forward
+    rows 0), so removing them cannot change the output."""
+    import lemma_backbone
+    import lemma_cut
+
+    outs, mids = lemma_backbone.slim_widths(width)
+    resnet = backbone.resnet
+
+    def kill(norm, keep):
+        norm.weight[keep:] = 0
+        norm.bias[keep:] = 0
+
+    kill(resnet.bn1, outs[0])
+    for stage in range(1, 6):
+        for norm in lemma_cut.stage_batch_norms(resnet, stage):
+            kill(norm, outs[stage - 1])
+        for block in getattr(resnet, f'layer{stage}'):
+            kill(block.bn1, mids[stage - 1])
+    ffn = lemma_backbone.round_to(lemma_backbone.FFN * width, 64)
+    for layer in backbone.transformer.layers:
+        layer.linear1.weight[ffn:] = 0
+        layer.linear1.bias[ffn:] = 0
+
+
+@torch.no_grad()
+def check_lemma_cut():
+    import copy
+
+    import lemma_cut
+    import lemma_teacher
+
+    torch.manual_seed(0)
+    lemma = lemma_teacher.LemmaSR().eval()
+    x = random_input()
+    reference = lemma(x)
+    pieces = (lemma_cut.forward_pieces(lemma.net, x)[2] - reference).abs().max().item()
+    identity = (lemma_cut.cut_lemma(lemma, (2, 3, 4, 5, 6), 1.0, 3)(x) - reference).abs().max().item()
+    dead = copy.deepcopy(lemma)
+    make_dead_backbone(dead.net.position_prior.vision.backbone, 0.5)
+    dead_cut = lemma_cut.cut_lemma(dead, (2, 3, 4, 5, 6), 0.5, 3)
+    channels = (dead_cut(x) - dead(x)).abs().max().item()
+    cut = lemma_cut.cut_lemma(lemma, (4, 5, 6), 0.5, 0)
+    cut_pieces = (lemma_cut.forward_pieces(cut.net, x)[2] - cut(x)).abs().max().item()
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'lemma_cut.pth')
+        lemma_cut.save(cut, path, note='check')
+        reload = tsrn_pruning.max_output_difference(cut, lemma_cut.load(path, 'cpu'), 'cpu')
+    counts = lemma_teacher.parameter_counts(cut)
+    print(f"8. cut LEMMA from LEMMA's weights: training forward = LEMMA ({pieces:.1e}), keep-all cut = LEMMA "
+          f"({identity:.1e}), half-width cut of a model whose removed channels are inactive = that model "
+          f"({channels:.1e}); B3_L0_w0.5 gives {tuple(cut(x).shape)}, its training forward = its own ({cut_pieces:.1e}), "
+          f"reload {reload:.1e}; {counts['inference']:,} inference parameters")
+    assert max(pieces, identity, channels, cut_pieces, reload) < TOLERANCE
+    assert lemma.net.position_prior.vision.backbone.resnet.layer1[0].bn2.weight.min() > 0  # LEMMA untouched
+
+
 if __name__ == '__main__':
     for case, parts in DEPTH_CASES.items():
         check_dead_units(case, parts)
@@ -280,4 +342,5 @@ if __name__ == '__main__':
     check_lemma_fast()
     check_lemma_reader()
     check_slim_backbone()
+    check_lemma_cut()
     print('All checks passed.')
