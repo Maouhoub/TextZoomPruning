@@ -23,9 +23,13 @@ Each check runs on the full model and on a depth-pruned one (a block and two GRU
    that keeps everything gives LEMMA's output; when exactly the channels a half-width cut removes are made
    inactive, the cut model still gives that model's output (so the right channels are copied); a saved
    cut model loads back the same.
+9. Resumable fine-tune (tsrn_experiment.fine_tune with a state file): a fine-tune cut during epoch 2 and
+   continued in a new session (other random generators) ends with the same weights as an uninterrupted
+   one, while another seed (another batch order) ends elsewhere.
 """
 import os
 import tempfile
+from types import SimpleNamespace
 
 import torch
 
@@ -332,6 +336,72 @@ def check_lemma_cut():
     assert lemma.net.position_prior.vision.backbone.resnet.layer1[0].bn2.weight.min() > 0  # LEMMA untouched
 
 
+class Disconnect(Exception):
+    """Stands for a Colab disconnect in check 9."""
+
+
+class FakeTextZoom(torch.utils.data.Dataset):
+    """Four random (HR, LR, label) training images, as the TextZoom loaders give them."""
+
+    def __init__(self):
+        generator = torch.Generator().manual_seed(2)
+        self.hr = torch.rand(4, 4, 32, 128, generator=generator)
+        self.lr = torch.rand(4, 4, *tsrn_pruning.LR_SIZE, generator=generator)
+
+    def __len__(self):
+        return len(self.hr)
+
+    def __getitem__(self, i):
+        return self.hr[i], self.lr[i], 'word'
+
+
+def max_weight_difference(a, b):
+    return max((x.float() - y.float()).abs().max().item()
+               for x, y in zip(a.state_dict().values(), b.state_dict().values()))
+
+
+def check_fine_tune_resume():
+    import tsrn_experiment as exp
+
+    args = SimpleNamespace(lr=1e-2, epochs=3, kd_weight=0.1, ft_rec_weight=0.0, select_by='last', patience=0,
+                           min_delta=0.0)
+    loader = torch.utils.data.DataLoader(FakeTextZoom(), batch_size=2, shuffle=True)  # order from the global generator
+    teacher = exp.frozen_copy(build())
+    calls = {'done': 0, 'cut_at': None}
+
+    def fake_evaluate(*_):  # validation itself is not checked here
+        calls['done'] += 1
+        if calls['done'] == calls['cut_at']:
+            raise Disconnect
+        return {'accuracy': {'crnn': 0.0}, 'psnr': 0.0}
+
+    def run(seed, state_path=None, cut_at=None):
+        calls.update(done=0, cut_at=cut_at)
+        student = build()
+        exp.set_seed(seed)
+        try:
+            exp.fine_tune(student, teacher, loader, None, None, None, args, 'cpu', log=lambda _: None,
+                          state_path=state_path)
+        except Disconnect:
+            return None
+        return student
+
+    real_evaluate, exp.evaluate = exp.evaluate, fake_evaluate
+    try:
+        whole, other_seed = run(seed=1), run(seed=99)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'fine_tune_state.pth')
+            assert run(seed=1, state_path=path, cut_at=2) is None  # cut in epoch 2, after epoch 1 was saved
+            saved_epoch = torch.load(path, map_location='cpu', weights_only=True)['epoch']
+            resumed = run(seed=99, state_path=path)  # a new session: its generators must be replaced by the saved ones
+    finally:
+        exp.evaluate = real_evaluate
+    same, elsewhere = max_weight_difference(whole, resumed), max_weight_difference(whole, other_seed)
+    print(f'9. resumable fine-tune: cut in epoch 2 of 3, continued after the saved epoch {saved_epoch} in a new '
+          f'session: difference to an uninterrupted run {same:.1e} (another batch order: {elsewhere:.1e})')
+    assert saved_epoch == 1 and same < 1e-6 < elsewhere
+
+
 if __name__ == '__main__':
     for case, parts in DEPTH_CASES.items():
         check_dead_units(case, parts)
@@ -343,4 +413,5 @@ if __name__ == '__main__':
     check_lemma_reader()
     check_slim_backbone()
     check_lemma_cut()
+    check_fine_tune_resume()
     print('All checks passed.')

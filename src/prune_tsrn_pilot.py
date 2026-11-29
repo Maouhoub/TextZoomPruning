@@ -18,7 +18,8 @@
 
 Run from src/ after the config points at the data and recognizers:
     python prune_tsrn_pilot.py --resume <tsrn checkpoint> --out_dir <results folder>
-A pilot whose results.json exists is skipped.
+A pilot whose results.json exists is skipped. A pilot cut by a disconnect redoes steps 1-3 (they are
+deterministic) and continues the fine-tune after its last finished epoch (fine_tune_state.pth).
 """
 import argparse
 import os
@@ -178,8 +179,9 @@ def main():
     print(f'4. fine-tuning for up to {args.epochs} epoch(s), reading-loss weight {args.ft_rec_weight:g}, '
           f'best epoch by validation {args.select_by}:', flush=True)
     exp.set_seed(args.seed + 1)
+    state_path = os.path.join(args.out_dir, 'fine_tune_state.pth')  # lets a cut run continue
     history, best_epoch = exp.fine_tune(student, teacher, data.train, data.val, textbase, val_recognizers, args,
-                                        device, recognition=recognition)
+                                        device, recognition=recognition, state_path=state_path)
 
     # 5. Measure the pruned model.
     print('5. measuring the pruned model...', flush=True)
@@ -198,6 +200,8 @@ def main():
                                   'depth': tsrn_depth.removed_parts(student), 'depth_selection': depth_selection,
                                   'gru_steps': tsrn_depth.gru_steps(student), 'fine_tune': history,
                                   'best_epoch': best_epoch, 'stages': stages})
+    if os.path.exists(state_path):
+        os.remove(state_path)  # finished: results.json and tsrn_pruned.pth hold everything
     print()
     print_summary(stages)
     print(f'\nSaved results.json, val_split.json and tsrn_pruned.pth to {args.out_dir}')

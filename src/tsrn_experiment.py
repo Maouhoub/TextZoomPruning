@@ -273,8 +273,27 @@ def scoring_loss(image_criterion, recognition=None, rec_weight=0.0):
 
 # ---------------------------------------------------------------- fine-tuning
 
+def rng_state():
+    """The state of every random generator the training draws from, in a form that
+    torch.load(weights_only=True) accepts (the numpy key array is kept as a list)."""
+    name, keys, position, has_gauss, cached = np.random.get_state()
+    return {'python': random.getstate(),
+            'numpy': (name, keys.tolist(), int(position), int(has_gauss), float(cached)),
+            'torch': torch.get_rng_state(),
+            'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []}
+
+
+def restore_rng_state(state):
+    random.setstate(state['python'])
+    name, keys, position, has_gauss, cached = state['numpy']
+    np.random.set_state((name, np.array(keys, dtype=np.uint32), position, has_gauss, cached))
+    torch.set_rng_state(state['torch'])
+    if state['cuda'] and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state['cuda'])
+
+
 def fine_tune(student, teacher, train_loader, val_loader, textbase, val_recognizers, args, device, log=print,
-              recognition=None):
+              recognition=None, state_path=None):
     """Train with the original TSRN loss plus output distillation; keep the best epoch on validation.
 
     Runs at most `args.epochs` epochs. With `args.patience` > 0 it stops early once the validation
@@ -283,13 +302,30 @@ def fine_tune(student, teacher, train_loader, val_loader, textbase, val_recogniz
     epoch runs and the last one is kept. Teacher and student see the same STN-aligned input, so the distillation target
     matches. With `args.ft_rec_weight` > 0, the CTC loss of a frozen CRNN reading the output
     (`recognition`) is added with that weight. Returns (history, best epoch).
+
+    With `state_path`, the training state (weights, optimizer, history, random generators) is saved there
+    after every epoch, and a later call with the same settings continues after the last saved epoch: a run
+    cut by a disconnect sees the same batches as an uninterrupted one.
     """
     criterion = ImageLoss(gradient=True, loss_weight=[1, 1e-4]).to(device)
     rec_weight = getattr(args, 'ft_rec_weight', 0.0)
     optimizer = optim.Adam(student.parameters(), lr=args.lr, betas=(0.5, 0.999))
     best_score, best_state, best_epoch, history = -float('inf'), None, None, []
-    epochs_without_gain = 0
-    for epoch in range(1, args.epochs + 1):
+    epochs_without_gain, first_epoch, stopped = 0, 1, False
+    settings = dict(vars(args))
+    if state_path and os.path.exists(state_path):
+        state = torch.load(state_path, map_location='cpu', weights_only=True)
+        if state['settings'] != settings:
+            raise SystemExit(f'{state_path} was saved with other settings; rerun with the original settings '
+                             'or delete the file to start the fine-tune again')
+        student.load_state_dict(state['student'])
+        optimizer.load_state_dict(state['optimizer'])
+        best_score, best_state, best_epoch = state['best_score'], state['best_state'], state['best_epoch']
+        history, epochs_without_gain, stopped = state['history'], state['epochs_without_gain'], state['stopped']
+        restore_rng_state(state['rng'])
+        first_epoch = state['epoch'] + 1
+        log(f"  continuing the fine-tune after epoch {state['epoch']} (state saved in {state_path})")
+    for epoch in ([] if stopped else range(first_epoch, args.epochs + 1)):
         student.train()
         losses = []
         for images_hr, images_lr, labels in train_loader:
@@ -323,10 +359,16 @@ def fine_tune(student, teacher, train_loader, val_loader, textbase, val_recogniz
             epochs_without_gain = 0
         else:
             epochs_without_gain += 1
-            if args.patience and epochs_without_gain >= args.patience:
-                log(f'  early stop: no {args.select_by} gain above {args.min_delta:g} for {args.patience} epochs; '
-                    f'keeping epoch {best_epoch}')
-                break
+        stopped = bool(args.patience) and epochs_without_gain >= args.patience
+        if state_path:
+            save_atomic({'epoch': epoch, 'settings': settings, 'student': student.state_dict(),
+                         'optimizer': optimizer.state_dict(), 'best_score': best_score, 'best_state': best_state,
+                         'best_epoch': best_epoch, 'history': history, 'epochs_without_gain': epochs_without_gain,
+                         'stopped': stopped, 'rng': rng_state()}, state_path)
+        if stopped:
+            log(f'  early stop: no {args.select_by} gain above {args.min_delta:g} for {args.patience} epochs; '
+                f'keeping epoch {best_epoch}')
+            break
     student.load_state_dict(best_state)
     tsrn_pruning.compact_gru_weights(student)
     return history, best_epoch
